@@ -24,17 +24,25 @@ Returns
 avgD  : (2,) ndarray  — mean Cohen's D for [AnCova, ComCAT]
 FPR   : (2,) ndarray  — false-positive rate at alpha=0.05
 
-Two-step correction (Zhao et al.)
-----------------------------------
-When `apply_2step_correction=True` (default), the harmonized data Y_comcat
-are pre-whitened before the GLM to account for the degrees-of-freedom
-inflation introduced by ComCAT (see simulate_comcat.m).
+Two-step correction (Li et al., 2023)
+-------------------------------------
+When `apply_2step_correction=True` (default), the GLM on the harmonized data is a
+generalized least-squares fit: the harmonized data AND the design are whitened with
+the correlation that the harmonization introduces (comcat._whitening_from_operator).
+The correlation is computed from the basis that the harmonization of this simulation
+removed (the unpenalized B-splines of the earlier ComCAT, one site).  Until 2026-12-17
+only the data were whitened, from the linear nuisance columns: that biased the effect
+size D and, with data that do not have mean 0, the false-positive rate.
+
+Li T, Zhang Y, Patil P, Johnson WE (2023). Overcoming the impacts of two-step batch
+effect correction on gene expression estimation and inference. Biostatistics 24(3),
+635-652. https://doi.org/10.1093/biostatistics/kxab039
 """
 
 from __future__ import annotations
 
 import numpy as np
-from numpy.linalg import pinv, matrix_rank, cholesky, inv, eigh
+from numpy.linalg import pinv, matrix_rank
 import scipy.stats
 
 
@@ -81,44 +89,42 @@ def _calc_glm(Y: np.ndarray, X: np.ndarray, c: np.ndarray):
     return T, trRV, Beta
 
 
-def _two_step_correction(Y_comcat: np.ndarray, X_col: np.ndarray,
-                          Z: np.ndarray) -> np.ndarray:
+def _two_step_correction(Y_comcat: np.ndarray, design: np.ndarray,
+                         removed: np.ndarray, preserved: np.ndarray | None):
     """
-    Zhao et al. two-step correction for degrees-of-freedom inflation.
+    GLS correction of Li et al. (2023) for a one-site harmonization.
 
-    Applies a pre-whitening transform S to Y_comcat so that a subsequent
-    GLM on [X, ones] has correct residual degrees of freedom.
+    The harmonization fits [ones, removed, preserved] jointly, removes the fit of
+    [ones, removed] and adds back its mean, so the harmonized data are L y + const
+    with L = I - R + 1 g' (R the fit of the removed columns, g' its mean).  Their
+    correlation is M = L L'.  Data and design are whitened with the pseudo-inverse
+    square root of M (comcat._whitening_from_operator); a GLM on the whitened data
+    and design then has rank(M) - rank(design) residual degrees of freedom.
 
     Parameters
     ----------
-    Y_comcat : (n_features, n_subjects)
-    X_col    : (n_subjects, 1)  — covariate of interest as column vector
-    Z        : (n_subjects, n_nuisance)
+    Y_comcat  : (n_features, n_subjects) harmonized data
+    design    : (n_subjects, p) design of the test
+    removed   : (n_subjects, k) basis of the nuisance effects that were removed
+    preserved : (n_subjects, r) covariates preserved by the harmonization, or None
 
     Returns
     -------
-    Y_corrected : (n_features, n_subjects)
+    Y_white   : (n_features, rank)
+    design_white : (rank, p)
     """
-    n = X_col.shape[0]
-    Id = np.eye(n)
+    from comcat import _whitening_from_operator
 
-    h1 = X_col @ pinv(X_col.T @ X_col) @ X_col.T
-    Z2 = np.column_stack([Z, np.ones(n)])
-    h12 = Z2 @ pinv(Z2.T @ (Id - h1) @ Z2) @ Z2.T @ (Id - h1)
-
-    reduce_ = Id - h12
-    M = reduce_ @ reduce_.T
-
-    vals, vecs = eigh(M)                   # eigenvalues in ascending order
-    noise = 1.0 / n
-    err = np.sum(vals) * noise
-    vals = np.where(vals < 1e-4, err, vals)
-
-    k_mat = vecs @ np.diag(vals) @ vecs.T
-    # s = chol(inv(k))' in MATLAB = lower-triangular Cholesky of inv(k)
-    s = cholesky(inv(k_mat))               # lower-triangular L s.t. L @ L.T = inv(k)
-
-    return Y_comcat @ s
+    n = design.shape[0]
+    parts = [np.ones((n, 1)), removed]
+    if preserved is not None:
+        parts.append(preserved)
+    A = np.column_stack(parts)
+    m = 1 + removed.shape[1]
+    R = A[:, :m] @ pinv(A)[:m]
+    L = np.eye(n) - R + np.outer(np.ones(n), R.mean(axis=0))
+    W, _, _ = _whitening_from_operator(L)
+    return Y_comcat @ W.T, W @ design
 
 
 # ---------------------------------------------------------------------------
@@ -152,7 +158,8 @@ def simulate_comcat(
     n_perm                 : number of permutations for null FPR (0 = skip)
     mean_only              : ComCAT mean-only mode
     no_fig                 : suppress matplotlib figures
-    apply_2step_correction : apply Zhao et al. DoF correction to ComCAT data
+    apply_2step_correction : test the ComCAT data by GLS (Li et al., 2023): data and
+                             design whitened with the correlation of the harmonization
     seed                   : random seed for reproducibility (None = random)
     gam_df                 : B-spline basis dimension per nuisance term (default 6).
                              Recommended values: 5–8 for typical continuous covariates.
@@ -168,7 +175,7 @@ def simulate_comcat(
     import os
     import sys
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'evaluation'))
-    from comcat_legacy import comcat as _comcat
+    from comcat_legacy import comcat as _comcat, _build_nuisance_basis
 
     # ---- amplitude defaults ------------------------------------------------
     a1_def, a2_def, a3_def, a4_def = 1.0, 0.2, 0.0, 0.5
@@ -236,10 +243,6 @@ def simulate_comcat(
         Beta_adj = Y @ pinv(XZ_adj.T)
         Y_adjusted = Y - Beta_adj[:, :n_nuisance] @ Z.T
 
-    # ---- Zhao two-step correction of ComCAT output -------------------------
-    if apply_2step_correction:
-        Y_comcat = _two_step_correction(Y_comcat, X[:, None], Z)
-
     # ---- GLM: AnCova (test X given Z as nuisance) --------------------------
     c_ancova = np.zeros(n_nuisance + 2)
     c_ancova[n_nuisance] = 1.0             # contrast on X
@@ -257,7 +260,15 @@ def simulate_comcat(
     c_comcat = np.array([1.0, 0.0])
     XZ_simple = np.column_stack([X, np.ones(n)])
 
-    T_comcat, trRV_comcat, Beta_comcat = _calc_glm(Y_comcat, XZ_simple, c_comcat)
+    if apply_2step_correction:
+        # GLS (Li et al., 2023): data and design whitened with the correlation of the
+        # harmonization, from the basis it removed; trRV = rank - 2
+        removed, _ = _build_nuisance_basis(Z, bounds, gam_df)
+        Y_white, XZ_white = _two_step_correction(
+            Y_comcat, XZ_simple, removed, None if no_preserving else X[:, None])
+        T_comcat, trRV_comcat, Beta_comcat = _calc_glm(Y_white, XZ_white, c_comcat)
+    else:
+        T_comcat, trRV_comcat, Beta_comcat = _calc_glm(Y_comcat, XZ_simple, c_comcat)
 
     D_comcat = 2.0 * T_comcat / np.sqrt(trRV_comcat)
     Thresh_comcat = scipy.stats.t.ppf(1 - 0.05, trRV_comcat)
@@ -396,7 +407,7 @@ def main():
     parser.add_argument("--no-fig", action="store_true",
                         help="Suppress matplotlib figures.")
     parser.add_argument("--no-2step", action="store_true",
-                        help="Disable Zhao et al. two-step DoF correction.")
+                        help="Test the ComCAT data by OLS instead of GLS (Li et al., 2023).")
     parser.add_argument("--seed", type=int, default=None,
                         help="Random seed for reproducibility.")
     parser.add_argument("--gam-df", type=int, default=6,

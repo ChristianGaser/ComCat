@@ -46,11 +46,30 @@ subject     : (n_subjects,) subject labels of repeated scans: adds subject terms
               only).  For traveling-subject or test-retest data with few subjects.
 clip        : False returns the affine harmonization also for non-negative data
 return_estimates : also return the fitted parameters (dict) for comcat_from_training()
+return_whitening : also return the whitening (dict) for tests on the harmonized data
+              with comcat_glm() or comcat_whiten() (see below)
 verbose     : print progress
 
 Returns Y_harmonized (as Y), beta_hat (coefficients of the full design), gamma_hat and
 delta_hat (the additive and multiplicative effects that were removed; site rows first),
-and with return_estimates the dict of estimates.
+with return_estimates the dict of estimates, and with return_whitening the whitening
+(always last).
+
+Tests on harmonized data
+------------------------
+Removing estimated site and nuisance effects correlates the harmonized scans, and an
+ordinary GLM on harmonized data overstates the evidence (Nygaard et al., 2016; Li et
+al., 2023).  With return_whitening=True, comcat() returns the linear operator L of the
+location harmonization (Y_h = L y + const for every feature) and W, the pseudo-inverse
+square root of the correlation M = L L'.  comcat_glm(Y_h, design, contrast, whitening)
+fits data AND design whitened with W (generalized least squares) with rank(M) -
+rank(design) degrees of freedom; comcat_whiten() returns both for other software.  With
+linear nuisance terms, one site (or location only and no empirical Bayes shrinkage) and
+a design spanned by the preserved covariates and the intercept, this is the one-step GLM
+with the site and nuisance terms in the design.  The empirical Bayes shrinkage and the
+scale step are not part of L (whitening['approximate'] names them); with unequal site
+variances and the scale step the test is conservative.  Use clip=False.  Cross-fitted
+data (comcat_crossfit) have another correlation and are not covered.
 
 comcat_from_training() applies the estimates to new scans, and comcat_crossfit()
 harmonizes every subject with a model that was not fitted on it.  Use the latter whenever
@@ -108,6 +127,7 @@ def comcat(
     preserve_bounds=None,
     subject=None,
     clip: bool = True,
+    return_whitening: bool = False,
     **removed,
 ):
     """ComCAT harmonization of sites and nuisance covariates.
@@ -137,7 +157,7 @@ def comcat(
                     break
         if n_subjects is None:
             # Nothing to harmonize
-            if return_estimates:
+            if return_estimates or return_whitening:
                 raise ValueError("Nothing to estimate: no batch, nuisance, preserve or "
                                  "subject.")
             return (np.array(Y, dtype=np.float32), np.array([]),
@@ -329,7 +349,8 @@ def comcat(
             print(f"[ComCAT] Nuisance penalty {nuisance_lambda:.3g}: {nuisance_edf:.1f} "
                   f"effective df of {n_Z} nuisance terms")
 
-    beta_hat = _solve(XZ, pen) @ Ym.T   # (n_cols, n_valid)
+    solver = _solve(XZ, pen)             # (n_cols, n_subjects), the same for all features
+    beta_hat = solver @ Ym.T             # (n_cols, n_valid)
 
     fitted_site = XZ[:, :n_batch + n_Z] @ beta_hat[:n_batch + n_Z, :]   # site + nuisance fit
     if ref_level is not None:
@@ -459,7 +480,23 @@ def comcat(
         Y_harmonized[:, ref_idx] = Y[:, ref_idx]
     nonnegative = _nonnegative(Y)
     if clip and nonnegative:
+        if return_whitening and np.any(Y_harmonized < 0):
+            warnings.warn(
+                "Negative harmonized values were set to 0.  Clipping is not linear and is "
+                "not part of the correlation model of the whitening: use clip=False for "
+                "inference on harmonized data.", UserWarning, stacklevel=2)
         np.maximum(Y_harmonized, 0, out=Y_harmonized)
+
+    # --------------------------------------------------- whitening (optional)
+    whitening = None
+    if return_whitening:
+        whitening = _harmonization_whitening(
+            XZ, solver, n_batch, n_Z, batches, ref_level, use_eb, mean_only)
+        if verbose:
+            print(f"[ComCAT] Whitening: rank {whitening['rank']} of {n_subjects} "
+                  f"({n_subjects - whitening['rank']} dimensions removed)"
+                  + (f"; approximate ({', '.join(whitening['approximate'])})"
+                     if whitening['approximate'] else ""))
 
     # --------------------------------------------------- full-space outputs
     # effects that were removed (empirical Bayes estimates with several sites)
@@ -476,6 +513,8 @@ def comcat(
         Y_harmonized = Y_harmonized.T
 
     if not return_estimates:
+        if return_whitening:
+            return Y_harmonized, beta_hat_full, gamma_hat, delta_hat, whitening
         return Y_harmonized, beta_hat_full, gamma_hat, delta_hat
 
     estimates = {
@@ -512,12 +551,178 @@ def comcat(
         'nuisance_edf':        nuisance_edf,
         'n_subject_cols':      subject_cols.shape[1],
     }
+    if return_whitening:
+        return Y_harmonized, beta_hat_full, gamma_hat, delta_hat, estimates, whitening
     return Y_harmonized, beta_hat_full, gamma_hat, delta_hat, estimates
+
+
+# ---------------------------------------------------------------------------
+# Inference on harmonized data
+# ---------------------------------------------------------------------------
+
+def comcat_whiten(Y_harmonized, design, whitening, check_design: bool = True):
+    """Whiten harmonized data and a design matrix for a GLS test.
+
+    The harmonization removes estimated site and nuisance effects and thereby
+    correlates the harmonized scans (Li et al., 2023).  whitening (from
+    comcat(..., return_whitening=True)) holds W (rank x n_subjects), which maps
+    the harmonized data onto rank uncorrelated components.  Data AND design are
+    transformed with the same W; an ordinary least-squares fit of the whitened
+    data on the whitened design is then the generalized least-squares fit, with
+    rank - rank(design) residual degrees of freedom.  Whitening only the data
+    gives biased estimates.
+
+    Parameters
+    ----------
+    Y_harmonized : (n_features, n_subjects) harmonized data (or the transpose)
+    design       : (n_subjects, p) design of the test; include the intercept.
+                   Its columns must lie in the span of the preserved covariates
+                   and the intercept: effects that were not preserved were partly
+                   removed by the harmonization (warning with check_design).
+    whitening    : dict returned by comcat(..., return_whitening=True)
+
+    Returns Y_white (n_features, rank) and design_white (rank, p).  Software that
+    fits a GLM to them must not add its own intercept (it is a whitened column of
+    design) and must use rank - rank(design) degrees of freedom.
+    """
+    W = whitening['W']
+    n = whitening['n_subjects']
+    Y = np.array(Y_harmonized, dtype=np.float64)
+    if Y.ndim == 1:
+        Y = Y[None, :]
+    if Y.shape[1] != n:
+        if Y.shape[0] == n:
+            Y = Y.T
+        else:
+            raise ValueError(f"Y_harmonized {Y.shape} does not have {n} subjects.")
+    D = _to_col_matrix(design, n)
+    if D.shape[1] == 0:
+        raise ValueError("design has no columns.")
+    if check_design:
+        _check_preserved(D, whitening['L'])
+    return Y @ W.T, W @ D
+
+
+def comcat_glm(Y_harmonized, design, contrast, whitening, check_design: bool = True):
+    """t-test of a contrast on harmonized data with the correlation that the
+    harmonization introduced (generalized least squares).
+
+    Parameters as for comcat_whiten(); contrast : (p,) weights of the design columns.
+
+    Returns a dict with 't' (n_features,), 'df' (residual degrees of freedom),
+    'beta' (p, n_features), 'con' (contrast estimates) and 'se' (their standard
+    errors).  For a harmonization with linear nuisance terms, location only and no
+    empirical Bayes shrinkage, and a design spanned by the preserved covariates
+    and the intercept, this equals the one-step GLM on the unharmonized data with
+    the site and nuisance terms in the design (whitening['approximate'] lists what
+    makes it an approximation).
+    """
+    Yw, Dw = comcat_whiten(Y_harmonized, design, whitening, check_design)
+    c = np.asarray(contrast, dtype=np.float64).ravel()
+    if c.size != Dw.shape[1]:
+        raise ValueError(f"contrast has {c.size} weights for {Dw.shape[1]} design columns.")
+    pD = pinv(Dw)                                    # (p, rank)
+    if np.linalg.norm(c - c @ pD @ Dw) > 1e-8 * max(1.0, np.linalg.norm(c)):
+        warnings.warn("The contrast is not estimable with this design.",
+                      UserWarning, stacklevel=2)
+    beta = pD @ Yw.T                                 # (p, n_features)
+    resid = Yw.T - Dw @ beta                         # (rank, n_features)
+    df = Dw.shape[0] - np.linalg.matrix_rank(Dw)
+    if df < 1:
+        raise ValueError(f"No residual degrees of freedom (rank {Dw.shape[0]} of the "
+                         f"whitened data, design rank {Dw.shape[0] - df}).")
+    sigma2 = np.sum(resid ** 2, axis=0) / df
+    con = c @ beta
+    se = np.sqrt(sigma2 * float(c @ pD @ pD.T @ c))
+    with np.errstate(divide='ignore', invalid='ignore'):
+        t = np.where(se > 0, con / se, np.nan)
+    return {'t': t, 'df': int(df), 'beta': beta, 'con': con, 'se': se}
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+# eigenvalues of the correlation matrix below this fraction of the largest are treated
+# as removed: whitening amplifies a component by 1/sqrt(eigenvalue), at most 1e3 here,
+# which keeps float32 rounding of saved harmonized data negligible
+_WHITEN_TOL = 1e-6
+
+
+def _harmonization_whitening(XZ, solver, n_batch, n_Z, batches, ref_level, use_eb,
+                             mean_only, tol=_WHITEN_TOL):
+    """Linear operator L of the location harmonization and its whitening.
+
+    For every feature, comcat() returns Y_h = L y + const, where L removes the
+    site and nuisance fit of the joint model [sites | nuisance | preserved],
+    adds back the grand mean, gives sites with a single subject the size-weighted
+    mean site level of the others, and keeps the reference site unchanged.  L is
+    the same for all features because the design and the penalty are.  With
+    y ~ N(mu, sigma^2 I), Cov(Y_h) = sigma^2 M with M = L L' (the correlation
+    matrix of Li et al., 2023, for ComCAT's model).  The empirical Bayes
+    shrinkage of the site effects and the scale step are not linear and not
+    part of L (as in Li et al.); whitening['approximate'] names them when they
+    were applied.
+
+    Returns dict: W (rank, n), rank, n_subjects, L (n, n), eigenvalues of M,
+    approximate (list of str).
+    """
+    n = XZ.shape[0]
+    m = n_batch + n_Z
+    fit_cols = XZ[:, :m]
+    S_r = solver[:m].copy()                       # site and nuisance coefficients
+    R0 = fit_cols @ S_r                           # site and nuisance fit
+    if ref_level is not None:
+        g = R0[batches[ref_level]].mean(axis=0)   # grand mean = level of the reference site
+    else:
+        g = R0.mean(axis=0)
+    n_batches = np.array([len(b) for b in batches])
+    single = [i for i in range(n_batch) if n_batches[i] < 2 and i != ref_level]
+    if single and n_batch > 1:
+        others = [i for i in range(n_batch) if i not in single] or list(range(n_batch))
+        w = n_batches[others].astype(np.float64)
+        S_r[single] = (w / w.sum()) @ S_r[others]
+    L = np.eye(n) - fit_cols @ S_r + np.outer(np.ones(n), g)
+    if ref_level is not None:
+        ref_idx = batches[ref_level]
+        L[ref_idx] = np.eye(n)[ref_idx]
+    W, rank, vals = _whitening_from_operator(L, tol)
+    approximate = []
+    if use_eb:
+        approximate.append('empirical Bayes shrinkage of the site effects')
+    if not mean_only and n_batch > 1:
+        approximate.append('scale step of the sites')
+    return {'W': W, 'rank': rank, 'n_subjects': n, 'L': L, 'eigenvalues': vals,
+            'approximate': approximate}
+
+
+def _whitening_from_operator(L, tol=_WHITEN_TOL):
+    """W (rank, n) with W M W' = I on the range of M = L L' (pseudo-inverse square
+    root).  The null space of M (the removed dimensions) is dropped instead of being
+    filled with a small eigenvalue as in Li et al. (2023): the harmonized data have
+    no component there, and dropping it gives the residual degrees of freedom of the
+    one-step model without a tuning parameter.  W comes from the eigendecomposition,
+    not from a Cholesky factor, so the results do not depend on the order of the
+    subjects."""
+    M = L @ L.T
+    vals, vecs = np.linalg.eigh(M)
+    keep = vals > tol * vals.max()
+    W = (vecs[:, keep] / np.sqrt(vals[keep])).T
+    return W, int(np.sum(keep)), vals[::-1]
+
+
+def _check_preserved(D, L, tol=1e-6):
+    """Warn about design columns that the harmonization did not preserve (L d != d)."""
+    LD = L @ D
+    norm = np.linalg.norm(D, axis=0)
+    rel = np.linalg.norm(LD - D, axis=0) / np.where(norm > 0, norm, 1.0)
+    bad = np.flatnonzero(rel > tol)
+    if bad.size:
+        warnings.warn(
+            f"Design column(s) {bad.tolist()} are not preserved by the harmonization "
+            f"(relative change {np.max(rel[bad]):.2g}): their effects were partly removed "
+            "with the site and nuisance effects, and tests of them are biased.  Add them "
+            "to the preserved covariates of comcat().", UserWarning, stacklevel=3)
 
 def _same(a, b) -> bool:
     try:
@@ -1149,6 +1354,9 @@ def comcat_crossfit(
 
     Returns Y_harmonized (orientation as Y), and with return_folds the folds.
     """
+    if kwargs.pop('return_whitening', False):
+        raise ValueError("return_whitening is for in-sample harmonization with comcat(): "
+                         "cross-fitted data have another correlation structure.")
     Y = np.array(Y, dtype=np.float64)
     n = None
     for arr in (batch, subject):
