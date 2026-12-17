@@ -128,6 +128,50 @@ With empirical Bayes, the location effects of the other sites are shrunk as diff
 All estimates (grand mean, pooled standard deviation, site, nuisance and preserved effects, knots and penalty) can be applied to new scans of the sites seen during estimation (`comcat_from_training()`); scans of other sites get the size-weighted mean site level, so that only their nuisance effects are removed. `comcat_crossfit()` splits the subjects into folds stratified by site and harmonizes every fold with a model estimated on the other folds. In-sample harmonization is optimistic: on real data the mean absolute error of BrainAGE was 6–27% lower in-sample than held out, and with many site terms effect sizes rose by about 10%, for ComBat and ComCat alike. Cross-fit whenever harmonized data are scored by a model trained elsewhere or harmonization methods are compared.
 
 
+#### Tests on harmonized data
+
+*Why a correction is needed.* The harmonized data are not independent: every scan has site and nuisance effects removed that were estimated from all scans. Consider the location harmonization with linear terms and no empirical Bayes shrinkage, and write $\mathbf{X}_2 = [\mathbf{B}\ \tilde{\mathbf{Z}}]$ for the removed and $\mathbf{X}_1$ for the preserved columns. Regressing the harmonized data on $[\mathbf{X}_1\ \mathbf{1}]$ then returns exactly the estimate and the residuals of the one-step model on $[\mathbf{X}_2\ \mathbf{X}_1]$, because those residuals are orthogonal to all of its columns. Only the standard error differs. It ignores how strongly the tested column is correlated with $\mathbf{X}_2$, so $t$ is too large by $1/\sqrt{1 - R^2}$, with $R^2$ that of the tested column regressed on $\mathbf{X}_2$ (after the other preserved columns), and the residual degrees of freedom are too many by the number of removed columns (Nygaard et al., 2016; Li et al., 2023).
+
+*Linear operator of the harmonization.* With the scale step and empirical Bayes left aside, the harmonized data of every feature are an affine function of its data,
+
+$$Y^{\text{ComCat}}_v = \mathbf{L}\, Y_v + c_v \mathbf{1}, \qquad \mathbf{L} = \mathbf{I} - [\mathbf{B}\ \tilde{\mathbf{Z}}]\, \mathbf{S}_{[\text{batch},Z]} + \mathbf{1}\mathbf{g}^\top,$$
+
+where $\mathbf{S} = (\mathbf{A}^\top\mathbf{A} + \boldsymbol{\Lambda})^{+}\mathbf{A}^\top$ is the penalized least-squares operator of the joint model, $\mathbf{S}_{[\text{batch},Z]}$ its site and nuisance rows, and $\mathbf{g}^\top$ the row that gives the grand mean (the mean of the fitted site and nuisance level over all subjects, or over the reference site). The rows of $\mathbf{S}$ for sites with a single subject are replaced by the size-weighted mean of the other sites' rows, as in the adjustment, and the rows of $\mathbf{L}$ for the subjects of a reference site are those of $\mathbf{I}$. $\mathbf{L}$ is the same for all features, because the design and the penalty are. Preserved effects pass unchanged: $\mathbf{L}\mathbf{X} = \mathbf{X}$ and $\mathbf{L}\mathbf{1} = \mathbf{1}$.
+
+*Correlation and whitening.* If $Y_v \sim N(\boldsymbol{\mu}_v, \sigma_v^2 \mathbf{I})$, the harmonized data have covariance $\sigma_v^2 \mathbf{M}$ with
+
+$$\mathbf{M} = \mathbf{L}\mathbf{L}^\top = \mathbf{Q}\boldsymbol{\Lambda}_M\mathbf{Q}^\top .$$
+
+This is the correlation matrix of Li et al. (2023), here for ComCAT's model. $\mathbf{M}$ is singular: the removed directions have no variance in the harmonized data. Eigenvalues below $10^{-6}$ times the largest are treated as removed. With the $r$ retained eigenvectors $\mathbf{Q}_r$ and eigenvalues $\boldsymbol{\Lambda}_r$,
+
+$$\mathbf{W} = \boldsymbol{\Lambda}_r^{-1/2}\mathbf{Q}_r^\top \quad (r \times N), \qquad \mathbf{W}\mathbf{M}\mathbf{W}^\top = \mathbf{I}_r .$$
+
+The bound on the eigenvalues limits the amplification of a component to $10^3$, so that float32 rounding of saved harmonized data stays negligible.
+
+*Generalized least squares.* For a design $\mathbf{D}$ ($N \times p$) and a contrast $\mathbf{c}$, `comcat_glm()` fits the whitened data $\mathbf{W}Y^{\text{ComCat}}_v$ to the whitened design $\mathbf{W}\mathbf{D}$ by least squares:
+
+$$\hat{\boldsymbol{\beta}}_v = (\mathbf{W}\mathbf{D})^{+}\mathbf{W}Y^{\text{ComCat}}_v, \qquad \text{df} = r - \operatorname{rank}(\mathbf{W}\mathbf{D}), \qquad t_v = \frac{\mathbf{c}^\top\hat{\boldsymbol{\beta}}_v}{\sqrt{\hat\sigma_v^2\, \mathbf{c}^\top (\mathbf{W}\mathbf{D})^{+}(\mathbf{W}\mathbf{D})^{+\top}\mathbf{c}}} .$$
+
+Both data and design must be whitened. Whitening only the data, as in the simulation code before 2026-12-17, regresses $\mathbf{W}Y$ on a design whose expectation it no longer matches, which biases the estimates.
+
+*Exactness.* With linear nuisance terms, location only, no empirical Bayes shrinkage (one site, or a single feature) and a design spanned by the preserved covariates and the intercept, the GLS estimate, $t$ and df equal those of the one-step model on $[\mathbf{B}\ \tilde{\mathbf{Z}}\ \mathbf{D}]$ (`tests/test_comcat_whitening.py`: maximum difference of $t$ $8 \times 10^{-15}$, identical df). That $\mathbf{L}$ reproduces the harmonization is tested for sites, penalized and linear nuisance terms, a reference site, a single-subject site and subject terms (one feature, so that no empirical Bayes shrinkage applies).
+
+*Approximations.* Empirical Bayes shrinks the site effects that are removed, and the scale step divides the residuals of each site by a variance estimated per feature. Neither is linear, and neither is part of $\mathbf{L}$, as in Li et al. (2023). `whitening['approximate']` names them when they were applied. In simulated null data (group shares rising from 15% to 85% over the sites, an IQM that differs between the groups, one seed with 2,000 features per condition), the two-sided false-positive rate at 0.05 was:
+
+| Condition | GLM on harmonized data | `comcat_glm()` |
+|---|---|---|
+| 5 sites, 10–30 subjects, equal variances, `mean_only` | 0.111 | 0.051 |
+| same, with scale step | 0.119 | 0.058 |
+| 4 sites, 40–100 subjects, unequal variances, `mean_only` | 0.096 | 0.042 |
+| same, with scale step | 0.070 | 0.021 |
+
+With unequal site variances and the scale step, the test is conservative, as Li et al. (2023) also found for ComBat+Cor with large variance batch effects. Use `mean_only=True` for tests.
+
+*Differences from ComBat+Cor (Li et al., 2023).* (1) $\mathbf{M}$ comes from the operator that ComCAT applies (sites, penalized nuisance splines, grand mean, reference site, single-subject sites), not from a linear group–batch design. (2) The null space of $\mathbf{M}$ is dropped (pseudo-inverse), instead of its eigenvalues being replaced by $\theta = \zeta \sum_k \lambda_k$. This needs no tuning parameter $\zeta$ and gives the degrees of freedom of the one-step model, whereas filling the null space counts the removed dimensions as residual degrees of freedom. (3) The whitening comes from the eigendecomposition, not a Cholesky factor, so the results do not depend on the order of the subjects.
+
+*Scope.* `comcat()` in-sample only. Cross-fitted data are harmonized with operators fitted on other folds and have another correlation (`comcat_crossfit` rejects the option). Design columns must lie in the span of the preserved covariates and the intercept; `comcat_whiten()` warns about columns with $\mathbf{L}\mathbf{d} \neq \mathbf{d}$, whose effects were partly removed. Clipping of negative values is not linear: use `clip=False`.
+
+
 #### Options
 
 **Flexible preserved covariates (`preserve_df`).** Each continuous preserved covariate $x_r$ (at least `preserve_df` + 2 distinct values) is expanded into an unpenalized cubic B-spline basis, $x_r \mapsto \tilde{\mathbf{X}}_r = [b_1(x_r), \ldots, b_d(x_r)]$; binary or categorical covariates stay linear. Estimation is unchanged, with $\tilde{\mathbf{X}}$ in place of $\mathbf{X}$ in the joint model, and the preserved effect $\tilde{\mathbf{X}}_j\hat{\boldsymbol{\beta}}_{\tilde{X},v}$ is added back. With a linear $\mathbf{X}$, nuisance splines can take up the nonlinear part of the effect of $\mathbf{X}$ when $\mathbf{Z}$ depends nonlinearly on $\mathbf{X}$ (for example, image quality is worse in children and older adults). In a simulation with a lifespan-like age curve and seven IQMs that are U-shaped functions of age, the linear age term lost most of the age curve, whereas with `preserve_df` the loss was a few percent (`tests/test_comcat_options.py`). Use it for wide age ranges.
@@ -146,3 +190,7 @@ Eilers PHC, Marx BD (1996). Flexible smoothing with B-splines and penalties. *St
 Fortin JP, Parker D, Tunç B, Watanabe T, Elliott MA, Ruparel K, et al. (2017). Harmonization of multi-site diffusion tensor imaging data. *NeuroImage*, 161, 149–170.
 
 Johnson WE, Li C, Rabinovic A (2007). Adjusting batch effects in microarray expression data using empirical Bayes methods. *Biostatistics*, 8(1), 118–127.
+
+Li T, Zhang Y, Patil P, Johnson WE (2023). Overcoming the impacts of two-step batch effect correction on gene expression estimation and inference. *Biostatistics*, 24(3), 635–652.
+
+Nygaard V, Rødland EA, Hovig E (2016). Methods that remove batch effects while retaining group differences may lead to exaggerated confidence in downstream analyses. *Biostatistics*, 17(1), 29–39.

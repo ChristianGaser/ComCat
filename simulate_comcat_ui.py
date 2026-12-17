@@ -61,7 +61,7 @@ def run_sweep(
     n             : sample size per simulation
     n_sim         : number of simulation columns in Y
     mean_only     : ComCAT mean-only mode
-    apply_2step_correction : apply Zhao correction to ComCAT output
+    apply_2step_correction : test the ComCAT output by GLS (Li et al., 2023)
     seed          : base random seed (each cell gets seed + cell_index)
     verbose       : print progress
     gam_df        : B-spline basis dimension per nuisance term (default 6)
@@ -244,7 +244,7 @@ def main():
     parser.add_argument("--mean-only", action="store_true", default=False,
                         help="ComCAT mean-only mode.")
     parser.add_argument("--no-2step", action="store_true",
-                        help="Disable Zhao et al. two-step DoF correction.")
+                        help="Test the ComCAT data by OLS instead of GLS (Li et al., 2023).")
     parser.add_argument("--seed", type=int, default=None,
                         help="Base random seed for reproducibility.")
     parser.add_argument("--output", type=str, default=None,

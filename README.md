@@ -2,8 +2,7 @@
 > This project is **under construction** and might contain bugs. **If you experience any issues, please [let me know](https://github.com/ChristianGaser/ComCat/issues)!**
 
 > [!CAUTION]
-> **Current scope is limited to BrainAGE and normative modelling workflows.**  
-> For general GLM-based group analyses, harmonizing data with ComCAT and then running a standard GLM inflates degrees of freedom and leads to inflated false-positive rates. The two-step correction proposed by Li et al. that addresses this problem is **not yet implemented** in the production pipeline (`comcat_ui.py`). It is only available inside the simulation framework (`simulate_comcat.py`) for evaluation purposes. Until the Li et al. correction is integrated, avoid using ComCAT-harmonized data as input to group-comparison GLMs.
+> **Group tests on harmonized data need a correction.** Removing estimated site and nuisance effects correlates the harmonized scans. A standard GLM on ComCAT-harmonized data (as on ComBat-harmonized data) ignores this and inflates false-positive rates, most when the groups are spread unevenly over the sites. In Python, use `comcat(..., return_whitening=True)` with `comcat_glm()` (see [Tests on harmonized data](#tests-on-harmonized-data)), or put the site and IQM terms into the GLM instead of harmonizing. The command-line tools (`comcat_ui.py`, `comcat_mat.py`) do not offer the correction yet.
 
 # ComCAT — Combating CovariATe Effects
 
@@ -49,8 +48,9 @@ Y_h = comcat_crossfit(Y, site, iqm, preserve, folds=5)
   within the sites.
 - **Wide age ranges** (children to old age): `preserve_df='same'` preserves nonlinear age
   effects.
-- **Voxel-wise group tests:** put the site and IQM terms into the GLM instead of testing
-  harmonized data; a test after harmonization overstates the degrees of freedom.
+- **Group tests on harmonized data:** `return_whitening=True` and `comcat_glm()` (GLS with
+  the correlation of the harmonized data), with `mean_only=True` and `clip=False`. Putting
+  the site and IQM terms into the GLM instead gives the same result with linear IQM terms.
 
 ---
 
@@ -91,6 +91,7 @@ Y_harmonized, beta_hat, gamma_hat, delta_hat = comcat(
 | `subject` | `None` | subject labels of repeated scans: effects estimated within subjects (location only) |
 | `clip` | `True` | set negative harmonized values to 0 if the input has none; `False` returns the affine harmonization |
 | `return_estimates` | `False` | also return the fitted parameters for `comcat_from_training()` |
+| `return_whitening` | `False` | also return the whitening for tests on the harmonized data (`comcat_glm()`, `comcat_whiten()`); always the last output |
 | `verbose` | `False` | print progress |
 
 `gamma_hat` and `delta_hat` are the additive and multiplicative effects that were removed
@@ -115,6 +116,72 @@ Y_h = comcat_crossfit(Y, site, iqm, preserve,
 
 With `subject_terms=True`, the effects are estimated within subjects; this is for
 traveling-subject or test–retest data with few subjects.
+
+### Tests on harmonized data
+
+```python
+from comcat import comcat, comcat_glm, comcat_whiten
+
+Y_h, *_, wh = comcat(Y, site, iqm, preserve, mean_only=True, clip=False,
+                     return_whitening=True)
+design = np.column_stack([np.ones(n), age, diagnosis])   # preserved covariates + intercept
+res = comcat_glm(Y_h, design, [0, 0, 1], wh)              # res['t'], res['df'], res['con']
+
+# for other software: whitened data (features x rank) and design (rank x p)
+Y_w, design_w = comcat_whiten(Y_h, design, wh)
+```
+
+- **Why.** The harmonized scans are correlated, because every scan has the estimated site
+  and nuisance effects removed, and these were estimated from all scans. An ordinary GLM
+  ignores this. Its t is too large by about 1/√(1 − R²), where R² is the share of the
+  tested covariate's variance that the removed site and nuisance terms explain, and its
+  degrees of freedom are too many by the number of removed terms (Nygaard et al., 2016;
+  Li et al., 2023).
+- **What `comcat_glm()` does.** The location harmonization is linear in the data:
+  Y_h = L y + const for every feature, with the same L (n × n). The harmonized data
+  therefore have the correlation M = L Lᵀ. Data **and** design are whitened with the
+  pseudo-inverse square root of M, and the GLM is fitted to both: generalized least
+  squares with rank(M) − rank(design) degrees of freedom. Whitening only the data gives
+  biased estimates.
+- **Exactness.** With linear IQM terms, location only, no empirical Bayes shrinkage and a
+  design spanned by the preserved covariates and the intercept, `comcat_glm()` equals
+  the one-step GLM with the site and IQM terms in the design: identical t and degrees of
+  freedom (`tests/test_comcat_whitening.py`). Empirical Bayes shrinkage and the scale
+  step are not linear and not part of L; `wh['approximate']` names them when they were
+  applied.
+- **False-positive rates** (two-sided 0.05; simulated null data with group shares rising
+  from 15% to 85% over the sites and an IQM that differs between the groups; one seed of
+  `tests/test_comcat_whitening.py`, 2,000 features each): GLM on harmonized data
+  0.070–0.119, `comcat_glm()` 0.042–0.058. With unequal site variances and the scale
+  step, `comcat_glm()` was conservative (0.021), as in Li et al. (2023). Prefer
+  `mean_only=True` for tests.
+- **The design** may only contain the intercept and effects that were preserved, or a
+  subset of them. Effects that were not preserved were partly removed with the site and
+  nuisance effects; `comcat_whiten()` warns about such columns.
+- **Other software** that fits a GLM to `Y_w` and `design_w` must not add its own
+  intercept (the whitened intercept is a column of `design_w`) and must use
+  rank − rank(design) degrees of freedom. The rows of `Y_w` are no longer scans, so they
+  cannot be written back as images of subjects.
+- **Limits.** In-sample harmonization with `comcat()` only: cross-fitted data
+  (`comcat_crossfit`) have another correlation, and the option is rejected there. Use
+  `clip=False`: clipping is not linear (a warning tells when it changed values). L and M
+  are n × n matrices, and the eigendecomposition takes O(n³) time.
+
+Compared with ComBat+Cor of Li et al. (2023), M is built from ComCAT's own operator (sites,
+penalized nuisance splines, grand mean, reference site, single-subject sites) rather than
+from a linear group–batch design. The removed dimensions are dropped (pseudo-inverse)
+instead of being filled with a small eigenvalue θ, so there is no tuning parameter ζ and
+the degrees of freedom are those of the one-step model. The eigendecomposition replaces
+the Cholesky factor, so the results do not depend on the order of the subjects. Details:
+[ComCat-Theory.md](ComCat-Theory.md#tests-on-harmonized-data).
+
+Li T, Zhang Y, Patil P, Johnson WE (2023). Overcoming the impacts of two-step batch effect
+correction on gene expression estimation and inference. *Biostatistics*, 24(3), 635–652.
+https://doi.org/10.1093/biostatistics/kxab039
+
+Nygaard V, Rødland EA, Hovig E (2016). Methods that remove batch effects while retaining
+group differences may lead to exaggerated confidence in downstream analyses.
+*Biostatistics*, 17(1), 29–39. https://doi.org/10.1093/biostatistics/kxv027
 
 ### Command line
 
@@ -218,6 +285,9 @@ age prediction (ABIDE: r = 0.690 vs. 0.688).
 - **IQMs are not purely technical.** ICR and contrastr vary mostly between subjects, and
   IQM differences between groups may partly reflect disease. Report results with and
   without the IQMs.
+- **Tests on harmonized data** need `comcat_glm()` or the one-step GLM (see above). The
+  correction is exact for the location harmonization without empirical Bayes shrinkage;
+  with the scale step and unequal site variances it is conservative.
 
 ---
 
@@ -226,7 +296,7 @@ age prediction (ABIDE: r = 0.690 vs. 0.688).
 | | |
 |---|---|
 | **Core** | |
-| `comcat.py` | `comcat()`, `comcat_from_training()`, `comcat_crossfit()` |
+| `comcat.py` | `comcat()`, `comcat_from_training()`, `comcat_crossfit()`, `comcat_glm()`, `comcat_whiten()` |
 | `comcat_mat.py` | command line for BA_data2mat mat-files, cross-fitted |
 | `comcat_ui.py` | file interface and command line for NIfTI, GIFTI, mat, text; in-sample |
 | `get_IQM_CAT.py`, `get_TIV_CAT.py` | IQM and TIV tables from CAT12 reports |
@@ -237,13 +307,13 @@ age prediction (ABIDE: r = 0.690 vs. 0.688).
 | `evaluation/comcat_legacy.py` | ComCAT before 2026-11-16 with all earlier options, frozen |
 | `evaluation/` | real-data evaluations of the earlier model ([HeldOut-Evaluation.md](HeldOut-Evaluation.md)) |
 | `decentralized_comcat.py` | decentralized harmonization of the earlier model ([Decentralized.md](Decentralized.md)) |
-| `simulate_comcat.py`, `simulate_comcat_ui.py` | simulation of group tests after harmonization (earlier model) |
+| `simulate_comcat.py`, `simulate_comcat_ui.py` | simulation of group tests after harmonization (earlier model; GLS of Li et al., 2023) |
 | `deprecated/` | the MATLAB implementation |
 
 ## Tests
 
 ```bash
-for t in tests/test_comcat_{vs_legacy,eb,scale,nuisance_models,options,edge_cases,mat}.py \
+for t in tests/test_comcat_{vs_legacy,eb,scale,nuisance_models,options,edge_cases,mat,whitening}.py \
          tests/test_combat_family.py; do python "$t" || break; done
 ```
 
@@ -256,6 +326,7 @@ for t in tests/test_comcat_{vs_legacy,eb,scale,nuisance_models,options,edge_case
 | `test_comcat_options.py` | `preserve_df`, `ref_batch`, new data |
 | `test_comcat_edge_cases.py` | constant and missing features, missing covariates, unseen sites, clipping |
 | `test_comcat_mat.py` | `comcat_mat.py` |
+| `test_comcat_whitening.py` | tests on harmonized data: L reproduces the harmonization, `comcat_glm()` equals the one-step GLM, false-positive rates, order of the subjects, warnings |
 | `test_combat_family.py` | comparison methods, incl. agreement with the R package if installed |
 | `test_comcat_py.py` | earlier model against the MATLAB code (needs reference files) |
 

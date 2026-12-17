@@ -87,7 +87,8 @@ def test_options_as_documented():
     defaults = {k: v.default for k, v in par.items() if v.kind == v.POSITIONAL_OR_KEYWORD}
     documented = dict(nuisance=None, preserve=None, mean_only=False, verbose=False,
                       ref_batch=None, return_estimates=False, nuisance_model='pspline',
-                      preserve_df=None, preserve_bounds=None, subject=None, clip=True)
+                      preserve_df=None, preserve_bounds=None, subject=None, clip=True,
+                      return_whitening=False)
     extra = set(defaults) - set(documented) - {'Y', 'batch'}
     wrong = {k: defaults.get(k) for k, v in documented.items() if defaults.get(k, '?') != v}
     check("options and defaults as documented (README)", not wrong and not extra,

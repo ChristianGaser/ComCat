@@ -1,5 +1,49 @@
 # Changelog
 
+## Unreleased (2026-12-17) - tests on harmonized data
+
+### Added
+
+- **`comcat(..., return_whitening=True)`** returns, as its last output, the whitening for
+  tests on the harmonized data: the linear operator L of the location harmonization
+  (Y_h = L y + const for every feature; sites, penalized or linear nuisance terms, grand
+  mean, reference site, single-subject sites, subject terms) and W, the pseudo-inverse
+  square root of the correlation M = L Lᵀ of the harmonized data (Li et al., 2023).
+- **`comcat_glm(Y_h, design, contrast, whitening)`**: generalized least squares, with data
+  and design whitened by W and rank(M) − rank(design) degrees of freedom. With linear
+  nuisance terms, location only, no empirical Bayes shrinkage and a design spanned by the
+  preserved covariates and the intercept, it equals the one-step GLM with the site and
+  nuisance terms in the design (t identical to 8e-15). Simulated null data, two-sided
+  0.05: GLM on harmonized data 0.070–0.119, `comcat_glm()` 0.042–0.058; with unequal site
+  variances and the scale step 0.021 (conservative).
+- **`comcat_whiten(Y_h, design, whitening)`**: whitened data and design for other software.
+  Warns about design columns that the harmonization did not preserve.
+- `tests/test_comcat_whitening.py`.
+
+Differences from ComBat+Cor of Li et al.: M from ComCAT's own operator instead of a linear
+group–batch design; the null space of M is dropped instead of filled with θ = ζ·Σλ, so
+there is no ζ and the degrees of freedom are those of the one-step model; eigendecomposition
+instead of a Cholesky factor, so the order of the subjects does not matter. Empirical
+Bayes shrinkage and the scale step are not part of L (`whitening['approximate']`).
+`comcat_crossfit` rejects the option; clipping changes values with a warning (use
+`clip=False`). The command-line tools do not offer the correction yet.
+
+### Fixed
+
+- **`simulate_comcat.py`: the two-step correction whitened only the data, not the design**,
+  and built the correlation from the linear nuisance columns instead of the B-spline basis
+  that the harmonization of the simulation removed. Both are fixed: data and design are
+  whitened with the correlation of the actual harmonization. With mean-0 data the old
+  correction kept the false-positive rate but biased the estimates (about 11–13% too
+  small in a check with linear nuisance and n = 50–500); with data of non-zero mean it
+  also changed the false-positive rate (0.274 at n = 50, 0.025 at n = 500) and depended on
+  the order of the subjects. After the fix (n = 200, 4,000 features, one nuisance column
+  correlated 0.5 with the effect): one-sided false-positive rate 0.052 (AnCova 0.050), mean effect
+  size D 0.323 (AnCova 0.329); without correction 0.082 and 0.378.
+- The correction was attributed to "Zhao et al." in the code; it is the ComBat+Cor
+  procedure of Li et al. (2023). The deprecated MATLAB `simulate_comcat.m` keeps the old
+  code.
+
 ## Unreleased (2026-11-16) — simplification: one model, nine options
 
 ComCAT had grown to 18 options, most of them added for the evaluations of the ComCat
